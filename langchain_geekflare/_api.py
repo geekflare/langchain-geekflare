@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Dict, Tuple
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
 
 import geekflare_api
 from geekflare_api import models
@@ -17,9 +19,19 @@ DEFAULT_BASE_URL = "https://api.geekflare.com"
 DEFAULT_TIMEOUT = 180.0
 
 # endpoint -> (ApiToolApi method prefix, request model, request kwarg name)
-_ENDPOINTS: Dict[str, Tuple[str, type, str]] = {
+# Endpoints without a request model take their arguments directly (job ids, paging).
+_ENDPOINTS: Dict[str, Tuple[str, Optional[type], str]] = {
     "search": ("search", models.SearchRequestDto, "search_request_dto"),
     "web_scrape": ("web_scrape", models.WebScrapeDto, "web_scrape_dto"),
+    "web_scrape_async": (
+        "web_scrape_async_start_api",
+        models.WebScrapeAsyncRequestDto,
+        "web_scrape_async_request_dto",
+    ),
+    "web_scrape_async_status": ("web_scrape_async_status_api", None, ""),
+    "web_scrape_async_cancel": ("web_scrape_async_cancel_api", None, ""),
+    "crawl": ("crawl_sync_api", models.CrawlStartRequestDto, "crawl_start_request_dto"),
+    "map": ("map_api", models.DiscoveryRequestDto, "discovery_request_dto"),
     "meta_scrape": ("meta_scrape", models.MetaScrapeDto, "meta_scrape_dto"),
     "brand": ("brand", models.BrandDto, "brand_dto"),
     "screenshot": ("screenshot", models.ScreenshotDto, "screenshot_dto"),
@@ -61,14 +73,16 @@ class GeekflareAPIWrapper(BaseModel):
         """Call ``endpoint`` with a camelCase JSON ``body``."""
         method_name, request_model, kwarg = _ENDPOINTS[endpoint]
         try:
-            request = request_model.from_dict(body)
+            arguments = (
+                {kwarg: request_model.from_dict(body)} if request_model else body
+            )
         except Exception as e:  # pydantic validation error from the SDK model
             raise ToolException(f"Invalid arguments for Geekflare {endpoint}: {e}") from e
 
         client, api = self._api()
         try:
             method = getattr(api, f"{method_name}_without_preload_content")
-            response = method(**{kwarg: request}, _request_timeout=self.timeout)
+            response = method(**arguments, _request_timeout=self.timeout)
             status = response.status
             raw = response.data
         except Exception as e:  # network errors, timeouts
@@ -91,3 +105,25 @@ class GeekflareAPIWrapper(BaseModel):
     async def acall(self, endpoint: str, body: Dict[str, Any]) -> Dict[str, Any]:
         """Async version of :meth:`call` (runs the SDK in a worker thread)."""
         return await asyncio.to_thread(self.call, endpoint, body)
+
+
+def load_job_content(results: List[Dict[str, Any]], timeout: float) -> List[Dict[str, Any]]:
+    """Replace each result's temporary ``contentUrl`` with the scraped content.
+
+    The links are signed, so the API key is not sent to them.
+    """
+
+    def load(result: Dict[str, Any]) -> Dict[str, Any]:
+        url = result.get("contentUrl")
+        if not url:
+            return result
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                page = json.loads(response.read())
+        except (OSError, ValueError):
+            return {**result, "contentError": "Could not load the content. Use contentUrl."}
+        rest = {k: v for k, v in result.items() if k != "contentUrl"}
+        return {**rest, "data": page.get("data"), "aiResult": page.get("aiResult")}
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return list(pool.map(load, results))
