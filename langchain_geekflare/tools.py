@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Type
 
 from langchain_core.callbacks import (
@@ -11,14 +12,27 @@ from langchain_core.callbacks import (
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field
 
-from langchain_geekflare._api import GeekflareAPIWrapper
+from langchain_geekflare._api import GeekflareAPIWrapper, load_job_content
 
 Device = Literal["desktop", "mobile"]
+ScrapeFormat = Literal[
+    "markdown", "markdown-llm", "html", "html-llm", "text", "text-llm", "json"
+]
+MAX_CONTENT_RESULTS = 20
 
 
 def _to_camel(name: str) -> str:
     head, *rest = name.split("_")
     return head + "".join(part.capitalize() for part in rest)
+
+
+def _scrape_defaults(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Send the Markdown default the tools promise (the API's own default is html-llm)."""
+    if "template" in body:
+        body["extractionMode"] = "template"
+    elif "format" not in body:
+        body["format"] = ["markdown"]
+    return body
 
 
 class _GeekflareTool(BaseTool):
@@ -143,13 +157,7 @@ class GeekflareSearch(_GeekflareTool):
 
 class GeekflareScrapeInput(BaseModel):
     url: str = Field(description="Full URL of the public page to scrape.")
-    formats: Optional[
-        List[
-            Literal[
-                "markdown", "markdown-llm", "html", "html-llm", "text", "text-llm", "json"
-            ]
-        ]
-    ] = Field(
+    formats: Optional[List[ScrapeFormat]] = Field(
         default=None,
         description="Output format(s), up to 3 (default markdown). *-llm variants strip boilerplate.",
     )
@@ -184,10 +192,173 @@ class GeekflareScrape(_GeekflareTool):
     field_aliases: ClassVar[Dict[str, str]] = {"formats": "format", "render_js": "renderJS"}
 
     def _body(self, **kwargs: Any) -> Dict[str, Any]:
+        return _scrape_defaults(super()._body(**kwargs))
+
+
+class GeekflareScrapeAsyncInput(BaseModel):
+    urls: List[str] = Field(
+        min_length=1,
+        max_length=10_000,
+        description="Full URLs of the public pages to scrape. Duplicates are removed.",
+    )
+    formats: Optional[List[ScrapeFormat]] = Field(
+        default=None, description="Output format(s) for every page, up to 3 (default markdown)."
+    )
+    render_js: Optional[bool] = Field(
+        default=None,
+        description="Force JavaScript rendering on or off. Omit to decide per page.",
+    )
+    template: Optional[Literal["product", "contact"]] = Field(
+        default=None, description="Return structured JSON with a ready-made template."
+    )
+
+
+class GeekflareScrapeAsync(_GeekflareTool):
+    """Start a background job that scrapes a list of up to 10,000 URLs."""
+
+    name: str = "geekflare_scrape_async"
+    description: str = (
+        "Scrape a list of up to 10,000 URLs as one background job and return the job id "
+        "right away. Follow it with geekflare_scrape_async_status. Credits are charged for "
+        "every page. Use geekflare_scrape for one page, and geekflare_crawl when you don't "
+        "have the URLs."
+    )
+    args_schema: Type[BaseModel] = GeekflareScrapeAsyncInput
+    endpoint: ClassVar[str] = "web_scrape_async"
+    field_aliases: ClassVar[Dict[str, str]] = {"formats": "format", "render_js": "renderJS"}
+
+    def _body(self, **kwargs: Any) -> Dict[str, Any]:
+        return _scrape_defaults(super()._body(**kwargs))
+
+
+class GeekflareScrapeAsyncStatusInput(BaseModel):
+    id: str = Field(min_length=1, description="Job id returned by geekflare_scrape_async.")
+    offset: Optional[int] = Field(default=None, ge=0, description="Results to skip.")
+    limit: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Results to return (default 50; default and maximum 20 with include_content).",
+    )
+    include_content: Optional[bool] = Field(
+        default=None,
+        description="Return the scraped content instead of a temporary contentUrl link.",
+    )
+
+
+class GeekflareScrapeAsyncStatus(_GeekflareTool):
+    """Get the progress and results of a background scraping job."""
+
+    name: str = "geekflare_scrape_async_status"
+    description: str = (
+        "Get the status, page counts, credits, and results of a geekflare_scrape_async job. "
+        "Free. If the job is queued or running, wait a few seconds before checking again. "
+        "Set include_content=true to read the pages, and page through them with offset."
+    )
+    args_schema: Type[BaseModel] = GeekflareScrapeAsyncStatusInput
+    endpoint: ClassVar[str] = "web_scrape_async_status"
+
+    def _body(self, **kwargs: Any) -> Dict[str, Any]:
+        include_content = kwargs.pop("include_content", None)
         body = super()._body(**kwargs)
-        if "template" in body:
-            body["extractionMode"] = "template"
+        if include_content:
+            body["limit"] = min(body.get("limit", MAX_CONTENT_RESULTS), MAX_CONTENT_RESULTS)
         return body
+
+    def _run(
+        self,
+        run_manager: Optional[CallbackManagerForToolRun] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        job = super()._run(run_manager=run_manager, **kwargs)
+        if kwargs.get("include_content") and job.get("results"):
+            job["results"] = load_job_content(job["results"], self.api_wrapper.timeout)
+        return job
+
+    async def _arun(
+        self,
+        run_manager: Optional[AsyncCallbackManagerForToolRun] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._run, **kwargs)
+
+
+class GeekflareScrapeAsyncCancelInput(BaseModel):
+    id: str = Field(min_length=1, description="Job id returned by geekflare_scrape_async.")
+
+
+class GeekflareScrapeAsyncCancel(_GeekflareTool):
+    """Cancel a background scraping job that has not finished."""
+
+    name: str = "geekflare_scrape_async_cancel"
+    description: str = (
+        "Cancel a geekflare_scrape_async job that has not finished. Pages already scraped "
+        "stay available and are charged."
+    )
+    args_schema: Type[BaseModel] = GeekflareScrapeAsyncCancelInput
+    endpoint: ClassVar[str] = "web_scrape_async_cancel"
+
+
+class _GeekflareSiteInput(BaseModel):
+    url: str = Field(description="Full URL to start from, or a sitemap URL.")
+    max_depth: Optional[int] = Field(
+        default=None, ge=0, description="Links away from the start URL to go (default 3)."
+    )
+    allow_patterns: Optional[List[str]] = Field(
+        default=None, description="Only include URLs matching these patterns, e.g. /docs/*."
+    )
+    deny_patterns: Optional[List[str]] = Field(
+        default=None, description="Skip URLs matching these patterns, e.g. /tag/*."
+    )
+
+
+class GeekflareCrawlInput(_GeekflareSiteInput):
+    max_pages: int = Field(
+        default=20,
+        ge=1,
+        le=500,
+        description="Most pages to fetch (default 20, up to 500). Every page costs credits.",
+    )
+    format: Optional[Literal["markdown", "html"]] = Field(
+        default=None, description="Output format for each page (default markdown)."
+    )
+    render_js: Optional[bool] = Field(
+        default=None,
+        description="Set false for static sites to keep every page at the lower credit rate.",
+    )
+
+
+class GeekflareCrawl(_GeekflareTool):
+    """Crawl a website from one URL and return its pages as Markdown or HTML."""
+
+    name: str = "geekflare_crawl"
+    description: str = (
+        "Crawl a website from a start URL and return the content of its pages. Use it to read "
+        "a site or section when you don't have the URLs. Credits are charged for every page, "
+        "so keep max_pages and allow_patterns tight, and run geekflare_map first to see what "
+        "a crawl would visit."
+    )
+    args_schema: Type[BaseModel] = GeekflareCrawlInput
+    endpoint: ClassVar[str] = "crawl"
+    field_aliases: ClassVar[Dict[str, str]] = {"render_js": "renderJS"}
+
+
+class GeekflareMapInput(_GeekflareSiteInput):
+    max_pages: Optional[int] = Field(
+        default=None, ge=1, le=10_000, description="Most URLs to return (default 500)."
+    )
+
+
+class GeekflareMap(_GeekflareTool):
+    """List every URL on a website with its status code and depth."""
+
+    name: str = "geekflare_map"
+    description: str = (
+        "List the URLs of a website with their HTTP status codes and link depth, without page "
+        "content. Use it to see a site before crawling, find broken pages, or build a URL "
+        "list. estimatedCredits is the minimum cost of crawling the pages found."
+    )
+    args_schema: Type[BaseModel] = GeekflareMapInput
+    endpoint: ClassVar[str] = "map"
 
 
 class GeekflareMetaScrapeInput(BaseModel):

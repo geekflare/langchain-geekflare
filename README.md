@@ -1,6 +1,6 @@
 # langchain-geekflare
 
-LangChain tools for the [Geekflare API](https://geekflare.com): live web search (including full Google SERP results), scraping public pages to Markdown or structured JSON, page metadata, brand data, screenshots, URL-to-PDF, and website diagnostics (uptime, DNS, DNSSEC, TLS, redirects, broken links, load time, mixed content, Lighthouse).
+LangChain tools for the [Geekflare API](https://geekflare.com): live web search (including full Google SERP results), scraping public pages to Markdown or structured JSON, crawling and mapping whole sites, scraping long URL lists in the background, page metadata, brand data, screenshots, URL-to-PDF, and website diagnostics (uptime, DNS, DNSSEC, TLS, redirects, broken links, load time, mixed content, Lighthouse).
 
 Built on the official Python SDK, [`geekflare-api`](https://pypi.org/project/geekflare-api/).
 
@@ -26,6 +26,11 @@ You can also pass it directly: `GeekflareSearch(geekflare_api_key="...")`.
 | --- | --- | --- |
 | `GeekflareSearch` | `geekflare_search` | Web, news, or image search; `serp=True` returns the full Google results page (AI Overview, People Also Ask) by country or city |
 | `GeekflareScrape` | `geekflare_scrape` | Page content as Markdown, text, HTML, or JSON; `template="product"` or `"contact"` for structured data |
+| `GeekflareScrapeAsync` | `geekflare_scrape_async` | Scrape up to 10,000 URLs as one background job |
+| `GeekflareScrapeAsyncStatus` | `geekflare_scrape_async_status` | Job progress and results; `include_content=True` returns the pages |
+| `GeekflareScrapeAsyncCancel` | `geekflare_scrape_async_cancel` | Cancel a job that has not finished |
+| `GeekflareCrawl` | `geekflare_crawl` | Content of a site's pages from one start URL, 20 pages by default and up to 500 |
+| `GeekflareMap` | `geekflare_map` | Every URL on a site with its status code, without page content |
 | `GeekflareMetaScrape` | `geekflare_meta_scrape` | Title, description, canonical, Open Graph, Twitter Card tags |
 | `GeekflareBrand` | `geekflare_brand` | Logos, brand colors, fonts, social profiles |
 | `GeekflareScreenshot` | `geekflare_screenshot` | Viewport, full-page, or element screenshot (hosted image URL) |
@@ -66,6 +71,36 @@ search.invoke({
 })
 ```
 
+Map a site, then crawl one section of it:
+
+```python
+from langchain_geekflare import GeekflareCrawl, GeekflareMap
+
+GeekflareMap().invoke({"url": "https://docs.example.com", "allow_patterns": ["/guides/*"]})
+
+GeekflareCrawl().invoke({
+    "url": "https://docs.example.com/guides/",
+    "allow_patterns": ["/guides/*"],
+    "max_pages": 50,
+})
+```
+
+Scrape a list of URLs in the background:
+
+```python
+import time
+
+from langchain_geekflare import GeekflareScrapeAsync, GeekflareScrapeAsyncStatus
+
+job = GeekflareScrapeAsync().invoke({"urls": ["https://example.com/a", "https://example.com/b"]})
+
+status = GeekflareScrapeAsyncStatus()
+while (result := status.invoke({"id": job["id"]}))["status"] in ("queued", "running"):
+    time.sleep(5)
+
+pages = status.invoke({"id": job["id"], "include_content": True})["results"]
+```
+
 ### Use with an agent
 
 ```python
@@ -89,7 +124,7 @@ Async is supported on every tool: `await tool.ainvoke({...})`.
 
 ## Notes
 
-- Every call spends Geekflare credits on your account; see [pricing](https://geekflare.com/pricing/).
+- Every call spends Geekflare credits on your account, and crawling and async scraping are charged per page; see [pricing](https://geekflare.com/pricing/).
 - Use the tools for publicly accessible pages only.
 - The tools send the URLs, queries, and options you pass to `api.geekflare.com`. See the [Geekflare privacy policy](https://geekflare.com/privacy/).
 

@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langchain-geekflare"
-version = "0.1.0"
-description = "LangChain tools for Geekflare: web search, scraping, screenshots, PDFs, brand data, and website diagnostics."
+version = "0.2.0"
+description = "LangChain tools for Geekflare: web search, scraping, crawling, screenshots, PDFs, brand data, and website diagnostics."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Geekflare", email = "support@geekflare.com" }]
 requires-python = ">=3.10"
-keywords = ["langchain", "geekflare", "web search", "scraping", "screenshot", "dns", "tools"]
+keywords = ["langchain", "geekflare", "web search", "scraping", "crawling", "screenshot", "dns", "tools"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Operating System :: OS Independent",
@@ -19,7 +19,7 @@ classifiers = [
 ]
 dependencies = [
   "langchain-core>=0.3.0,<2.0.0",
-  "geekflare-api>=0.3.2",
+  "geekflare-api>=0.6.0",
 ]
 
 [project.urls]

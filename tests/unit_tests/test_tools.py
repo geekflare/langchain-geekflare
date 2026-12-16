@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -13,8 +14,13 @@ from langchain_core.tools import ToolException
 import langchain_geekflare
 from langchain_geekflare import (
     GeekflareAPIWrapper,
+    GeekflareCrawl,
     GeekflareDnsRecords,
+    GeekflareMap,
     GeekflareScrape,
+    GeekflareScrapeAsync,
+    GeekflareScrapeAsyncCancel,
+    GeekflareScrapeAsyncStatus,
     GeekflareSearch,
     GeekflareUrlToPdf,
 )
@@ -51,8 +57,11 @@ def fake_api(monkeypatch: pytest.MonkeyPatch) -> _FakeApi:
             continue
 
         def fake(self: Any, *args: Any, _attr: str = attr, **kwargs: Any) -> Any:
-            request = next(v for k, v in kwargs.items() if k.endswith("_dto"))
-            calls.append({"method": _attr, "body": request.to_dict(), "kwargs": kwargs})
+            request = next((v for k, v in kwargs.items() if k.endswith("_dto")), None)
+            body = request.to_dict() if request else {
+                k: v for k, v in kwargs.items() if not k.startswith("_")
+            }
+            calls.append({"method": _attr, "body": body, "kwargs": kwargs})
             return SimpleNamespace(
                 status=calls.state["status"], data=json.dumps(calls.state["body"]).encode()
             )
@@ -64,7 +73,7 @@ def fake_api(monkeypatch: pytest.MonkeyPatch) -> _FakeApi:
 
 def test_every_tool_has_unique_name() -> None:
     names = [cls(geekflare_api_key="k").name for cls in _all_tools()]
-    assert len(names) == len(set(names)) == 15
+    assert len(names) == len(set(names)) == 20
 
 
 def test_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,3 +156,86 @@ def test_tool_returns_error_text_instead_of_raising(fake_api: Any) -> None:
 async def test_async_invoke(fake_api: Any) -> None:
     result = await GeekflareSearch(geekflare_api_key="k").ainvoke({"query": "x"})
     assert result["data"] == {"ok": True}
+
+
+def test_scrape_defaults_to_markdown(fake_api: Any) -> None:
+    GeekflareScrape(geekflare_api_key="k").invoke({"url": "https://example.com"})
+    assert fake_api[-1]["body"]["format"] == ["markdown"]
+    GeekflareScrape(geekflare_api_key="k").invoke(
+        {"url": "https://example.com", "template": "contact"}
+    )
+    assert "format" not in fake_api[-1]["body"]
+
+
+def test_crawl_body(fake_api: Any) -> None:
+    tool = GeekflareCrawl(geekflare_api_key="k")
+    tool.invoke({"url": "https://example.com"})
+    assert fake_api[-1]["method"] == "crawl_sync_api_without_preload_content"
+    assert fake_api[-1]["body"]["maxPages"] == 20
+    tool.invoke({"url": "https://example.com", "max_pages": 5, "max_depth": 1,
+                 "allow_patterns": ["/docs/*"], "deny_patterns": ["/tag/*"],
+                 "render_js": False, "format": "html"})
+    body = fake_api[-1]["body"]
+    assert (body["maxPages"], body["maxDepth"], body["format"]) == (5, 1, "html")
+    assert body["allowPatterns"] == ["/docs/*"]
+    assert body["denyPatterns"] == ["/tag/*"]
+    assert body["renderJS"] is False
+
+
+def test_map_body(fake_api: Any) -> None:
+    GeekflareMap(geekflare_api_key="k").invoke(
+        {"url": "https://example.com", "max_pages": 1000}
+    )
+    assert fake_api[-1]["method"] == "map_api_without_preload_content"
+    assert fake_api[-1]["body"]["maxPages"] == 1000
+
+
+def test_scrape_async_job(fake_api: Any) -> None:
+    GeekflareScrapeAsync(geekflare_api_key="k").invoke(
+        {"urls": ["https://example.com/a", "https://example.com/b"], "render_js": False}
+    )
+    assert fake_api[-1]["method"] == "web_scrape_async_start_api_without_preload_content"
+    body = fake_api[-1]["body"]
+    assert body["urls"] == ["https://example.com/a", "https://example.com/b"]
+    assert body["format"] == ["markdown"]
+    assert body["renderJS"] is False
+
+    GeekflareScrapeAsyncStatus(geekflare_api_key="k").invoke({"id": "job", "offset": 50})
+    assert fake_api[-1]["method"] == "web_scrape_async_status_api_without_preload_content"
+    assert fake_api[-1]["body"] == {"id": "job", "offset": 50}
+
+    GeekflareScrapeAsyncCancel(geekflare_api_key="k").invoke({"id": "job"})
+    assert fake_api[-1]["method"] == "web_scrape_async_cancel_api_without_preload_content"
+    assert fake_api[-1]["body"] == {"id": "job"}
+
+
+async def test_async_status_include_content(
+    fake_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested: List[str] = []
+
+    def urlopen(url: str, timeout: float) -> Any:
+        requested.append(url)
+        if url.endswith("broken"):
+            raise OSError("no connection")
+        return io.BytesIO(b'{"data": "# Page"}')
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    fake_api.state["body"] = {
+        "id": "job",
+        "status": "completed",
+        "results": [
+            {"url": "a", "contentUrl": "https://files.test/ok"},
+            {"url": "b", "contentUrl": "https://files.test/broken"},
+            {"url": "c", "status": "failed"},
+        ],
+    }
+    tool = GeekflareScrapeAsyncStatus(geekflare_api_key="k")
+    args = {"id": "job", "limit": 100, "include_content": True}
+    for result in (tool.invoke(args), await tool.ainvoke(args)):
+        ok, broken, failed = result["results"]
+        assert ok["data"] == "# Page" and "contentUrl" not in ok
+        assert broken["contentUrl"] and "contentError" in broken
+        assert failed == {"url": "c", "status": "failed"}
+        assert fake_api[-1]["body"] == {"id": "job", "limit": 20}
+    assert len(requested) == 4
